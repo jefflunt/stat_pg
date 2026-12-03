@@ -1,6 +1,6 @@
 # stat-pg User Guide
 
-`stat-pg` is a high-performance, minimalist PostgreSQL extension written in Rust (using `pgrx`) that runs metric ingestion and hierarchical time-series rollups directly inside the PostgreSQL database engine.
+`stat-pg` **v0.5.0** is a high-performance, minimalist PostgreSQL extension written in Rust (using `pgrx`) that runs metric ingestion and hierarchical time-series rollups directly inside the PostgreSQL database engine. That version is `Cargo.toml` and the latest git tag. The v1.1.0 badge on [statpg.com](https://statpg.com/) is the site's `version.txt`, not a tag in this repository.
 
 This guide explains how `stat-pg` works, its architectural relationship to Etsy's `statsd`, why it adopts a radically minimal philosophy to achieve multi-million metrics/second ingestion, and how to configure, emit, and query metrics effectively.
 
@@ -41,7 +41,7 @@ Traditional time-series systems typically place a separate service (such as Prom
 |         │                                                                         |
 |  [In-Memory Double-Buffered Array: `active_buffer` Vec<f64>]                      |
 |         │                                                                         |
-|  [Periodic 1.0s - 10.0s Flush: /dev/shm CSV COPY to `stat_pg_staging`]            |
+|  [Periodic flush, default 10s: /dev/shm CSV COPY to `stat_pg_staging`]            |
 |         │                                                                         |
 |  [Coordinator Merge & Watermark-Synchronized Cascading Rollups]                   |
 |         ├── stat_pg_secs   (1-second resolution)                                  |
@@ -74,7 +74,7 @@ While `statsd` implementations often maintain polymorphic metric types (timers, 
 |---|---|---|---|
 | **Engine Data Types** | Polymorphic structs, Histograms, Sets, Gauges | **Single Flat Float (`f64`) Array** | Eliminates pointer dereferencing, dynamic dispatch, and branch mispredictions in the hot loop. |
 | **Metric Identification** | Dynamic String keys in Hash Maps | **Pre-registered 2-byte Integer IDs** | Direct array index offset (`active_buffer[id] += val`). Zero hashing overhead per packet. |
-| **Aggregation Semantics** | Calculated at ingestion time | **Deferred to Query Time in SQL** | Whether a metric represents a Counter (`SUM`), Gauge (`AVG`), or Min/Max is determined in PostgreSQL SQL queries. |
+| **Aggregation Semantics** | Histograms, sets, gauges, percentiles at ingest | **One sum of `f64` per bucket** | Ingest only adds. SQL `SUM` of the stored buckets is the native reading. `AVG` / `MIN` / `MAX` run over those sums, not over the original samples, and a gauge's last value is not kept. |
 | **Network Protocol** | Variable-length text strings | **SIMD-parsed Packed Binary Datagrams** | 2 to 10 bytes per update. No ASCII float parsing (`atof`) in the critical ingestion path. |
 | **Storage Pipeline** | Per-point row inserts / LSM trees | **Double-Buffered CSV COPY via `/dev/shm`** | Bypasses PostgreSQL WAL logging overhead using unlogged staging tables and sorted B-Tree sequential index insertions. |
 
@@ -152,7 +152,9 @@ stat_pg.aggregate_30s = on           # Aggregate 30-day metrics (stat_pg_30s, de
 ```
 
 > [!NOTE]
-> Changes to `stat_pg.workers` require restarting the PostgreSQL service. Other parameters can be updated dynamically with `SELECT pg_reload_conf();`.
+> `stat_pg.workers` is applied in `_PG_init`, when background workers are registered. `stat_pg.bind_address`, `stat_pg.port`, `stat_pg.flush_interval`, and `stat_pg.threads_per_worker` are read once when each worker starts. Changing any of those requires a PostgreSQL restart. The `stat_pg.aggregate_*` toggles are read on each flush, so `SELECT pg_reload_conf();` is enough for them.
+>
+> `stat_pg.buffer_window` is still registered (default 5) and is not read by the UDP path. The old 5-second arrival window went away with the TCP protocol. The bucket timestamp is the worker's clock at flush time.
 
 ---
 
@@ -166,7 +168,7 @@ For existing applications utilizing standard StatsD client libraries (Python, No
 
 1. Launch `stat_pg_client`:
    ```bash
-   stat_pg_client --listen 127.0.0.1:8126 --server 127.0.0.1:8125 --db postgres://postgres:postgres@127.0.0.1:5432/postgres
+   stat_pg_client --listen 127.0.0.1:8126 --server 127.0.0.1:8125 --db postgres://postgres:postgres@127.0.0.1:5433/postgres
    ```
 2. Send standard StatsD lines over UDP to port `8126`:
    ```text
@@ -175,7 +177,11 @@ For existing applications utilizing standard StatsD client libraries (Python, No
    orders.revenue:199.99|curr
    system.cpu.load:72.5|g
    ```
-   `stat_pg_client` automatically registers unknown metric names in `stat_pg_metrics`, translates them to binary IDs, and batches updates to `stat-pg` on port `8125`.
+   `stat_pg_client` automatically registers unknown metric names in `stat_pg_metrics`, translates them to binary IDs, and batches updates to `stat-pg` on port `8125`. The client's compiled default database URL already uses host port `5433`, which is what `docker-compose.yml` publishes. A Postgres installed directly on the machine is usually `5432`; pass `--db` for that.
+
+   The extension socket does not parse StatsD text. A line sent to port `8125` is read as a binary segment count (the first byte) and does not become a row. Graphite/Carbon plaintext (`name value timestamp`) and the pickle protocol are not implemented.
+
+   Workers learn new metric ids when they flush (default every 10 seconds). An update whose id is above the max they have loaded is ignored, so the first sample for a brand-new name often does not land. Send it again after one flush interval. The proxy itself also batches for 1 second before it forwards anything.
 
 ### Method B: Native High-Performance Binary UDP Protocol (Port `8125`)
 
@@ -210,7 +216,7 @@ WHERE m.name = 'api.requests'
 ORDER BY s.at DESC;
 ```
 
-### Hourly Trend / Gauge Aggregation (Hours)
+### Hourly rollup
 ```sql
 SELECT 
     m.name AS metric_name,
@@ -223,10 +229,11 @@ WHERE m.name = 'orders.revenue'
 ORDER BY h.at ASC;
 ```
 
-### Dynamic Aggregation Types (Counters vs. Gauges)
-- **Counters / Cumulative Rates**: `SUM(s.value)`
-- **Gauges / Resource Percentages**: `AVG(s.value)` or `s.value`
-- **Peaks / Troughs**: `MAX(s.value)`, `MIN(s.value)`
+### What the stored number means
+Every accepted update is added into an in-memory `f64`. On flush, a bucket is written only when that sum is **greater than zero**. A flush that nets to zero or negative is dropped, so a decrement-only series can disappear.
+
+- **Counters**: `SUM(s.value)` across buckets.
+- **Anything else**: the table holds sums of samples, not a gauge's last write, a histogram, or the min/max of the raw values. `AVG(s.value)` averages those sums.
 
 ---
 

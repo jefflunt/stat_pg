@@ -4,295 +4,212 @@
   <a href="https://statpg.com/">
     <img src="https://statpg.com/assets/mascot-pulse-mecha.jpg" alt="stat_pg official mascot — The Pulse Mecha" width="380" />
   </a>
-  <br />
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license" /></a>
+  <a href="https://github.com/jefflunt/stat_pg/tags"><img src="https://img.shields.io/github/v/tag/jefflunt/stat_pg?label=latest%20tag" alt="Latest git tag" /></a>
 </p>
 
 <p align="center">
   🌐 <strong>Website:</strong> <a href="https://statpg.com/">https://statpg.com/</a>
+  · <strong>This tree:</strong> v0.5.0
 </p>
 
 A minimalist PostgreSQL extension for metric ingestion and aggregation.
 
-`stat-pg` runs a TCP socket listener directly inside the PostgreSQL database engine as a background worker process, aggregates metrics in-memory, and writes them to aggregate tables in periodic, transaction-safe batches. By doing this inside the database engine, millions of metrics per second can be aggregated while keeping the data queryable.
+`stat-pg` v0.5.0 (this crate, and the latest git tag) runs UDP listeners inside PostgreSQL as background workers, sums metrics in memory, and writes the sums to ordinary tables. You query them with SQL, including joins against the rest of your data.
 
-Visit **[statpg.com](https://statpg.com/)** for architecture deep-dives, benchmarks, and the optimization story.
+The extension listens on **UDP 8125** and speaks a binary packet format. It does not accept TCP, and it does not parse StatsD or Graphite text. Apps that already speak StatsD point at the bundled `stat_pg_client` proxy on **UDP 8126**, which registers names and forwards binary datagrams to 8125.
+
+[statpg.com](https://statpg.com/) has the architecture write-up and the optimization story. A few things on that site do not match this repository; they are listed at the bottom.
+
+---
+
+## Quickstart
+
+Docker is enough. The image builds the extension, `docker-compose.yml` preloads it, and publishes Postgres on host port **5433** and the ingest port on **8125/udp**. The first `cargo build` of the proxy is the slow part.
+
+```bash
+docker compose up --build -d
+until docker compose exec db pg_isready -U postgres; do sleep 1; done
+docker compose exec db psql -U postgres -c "CREATE EXTENSION IF NOT EXISTS stat_pg;"
+
+docker compose exec db cargo build --release --manifest-path client/Cargo.toml
+# Inside the db container Postgres listens on 5432. Host port 5433 is the compose mapping.
+docker compose exec -d db ./target/release/stat_pg_client \
+  --listen 127.0.0.1:8126 \
+  --server 127.0.0.1:8125 \
+  --db postgres://postgres:postgres@127.0.0.1:5432/postgres
+
+# The proxy batches for 1s, then inserts the name and sends binary UDP.
+# Workers only learn new ids on their flush (default 10s). A datagram for an
+# id they have not loaded yet is ignored, so the first sample often vanishes.
+# Send twice.
+sleep 2
+docker compose exec db bash -lc 'echo "api.request.count:1|c" >/dev/udp/127.0.0.1/8126'
+sleep 12
+docker compose exec db bash -lc 'echo "api.request.count:1|c" >/dev/udp/127.0.0.1/8126'
+sleep 12
+
+docker compose exec db psql -U postgres -c \
+  "SELECT m.name, s.at, s.value FROM stat_pg_secs s JOIN stat_pg_metrics m ON m.id = s.metric_id;"
+```
+
+`s.at` is the worker's Unix timestamp at flush time, not a timestamp from the client. `s.value` is the sum of samples in that bucket.
+
+Any StatsD library can send the same line. Point it at UDP **8126** on the proxy, not at 8125. From the host, with Rust installed, the proxy's defaults already match this compose file (listen `127.0.0.1:8126`, server `127.0.0.1:8125`, database `127.0.0.1:5433`):
+
+```bash
+cargo run --release --manifest-path client/Cargo.toml
+echo "api.request.count:1|c" | nc -u -w1 127.0.0.1 8126
+```
+
+Send it a second time after the flush interval, same as above. A Graphite/Carbon client (`name value timestamp`, or pickle) has nothing to connect to.
+
+---
+
+## How it compares
+
+`stat-pg` is for the job StatsD and Graphite got hired to do: fire a counter from the app, keep time rollups, ask questions later. The rollups are Postgres tables (`stat_pg_secs`, `stat_pg_mins`, `stat_pg_hours`, `stat_pg_days`, `stat_pg_30s`), so the question can be a join against users, tenants, or whatever else is in the database. `stat_pg_30s` is a 30-day bucket (`at / 2592000`), not a 30-second one.
+
+That is the whole compatibility claim.
+
+- **StatsD, partially.** `stat_pg_client` accepts `name:value|type` on UDP 8126 and sums every sample. `|ms` is stored as a second series named `{name}_ms`. `|curr` is marked `currency` and scaled by 10,000 in the proxy. Sample rates (`|@0.1`), sets, and histograms are not implemented. Gauges are summed, not last-write-wins.
+- **Not Graphite.** No Carbon plaintext listener, no pickle protocol, no Graphite functions.
+- **Not Prometheus.** No PromQL, no scrape, no label sets. A metric is a flat name plus a type string in `stat_pg_metrics`, and a summed `double precision` in a rollup table.
+- **No alerting.** Nothing in this repo evaluates rules or sends notifications.
+
+Ingest only adds. A bucket is written when its sum is greater than zero; a flush that nets to zero or below is dropped. `SUM` in SQL is the native reading. `AVG`, `MIN`, and `MAX` run over stored bucket sums, which is not the same as aggregating the original samples.
+
+The ingest port is open. UDP 8125 is unauthenticated and unencrypted, bound to `0.0.0.0` by default, inside the Postgres process. Any host that can send a datagram to it can add to any metric id the workers currently know. Names are not created on that port; they are inserted through SQL (the proxy does that with its database login). Do not publish 8125 on the public internet. There is no auth hook on the parser. This is early alpha.
+
+High ingest shares CPU, memory bandwidth, and the staging merge with your other queries. If that shows up in transaction latency, give `stat-pg` its own Postgres.
 
 ---
 
 ## Design
 
-- **Background Worker**: Spawns on Postgres boot to listen on TCP port `8125` (configurable).
-- **In-Memory Accumulator**: Aggregates metric sums across five resolutions (`secs`, `mins`, `hours`, `days`, `30s`)
-- **Transaction-Safe SPI Flush**: Flushes memory caches to tables in a single SQL transaction every `1.0` seconds (configurable).
+On startup the extension registers `stat_pg.workers` background workers (default 4, up to 16). Each worker binds the same UDP port with `SO_REUSEPORT` and, on Linux, pulls packets with `recvmmsg`. The compose file in this repo sets `stat_pg.workers=8`.
 
-
-### Super simplified:
-
-* A client sends a metric with:
-  * A metric name (i.e. `api.request.count`)
-  * A 64-bit integer representing the current UTC second
-  * A value for the metric (i.e. a count, `1` - integers and floats supported)
-* A client-side batcher collects metrics locally before sending to the server, in order to send less total traffic to the server. So, multiple `api.request.count` metrics per second are accumulated locally and sent as `api.request.count 1784378411 7`.
-* The server receives the metrics from multiple connected clients, aggregates then in-memory, then flushes the aggregate values to the database once per second (default, configurable).
-
-### One layer deeper: binary encoding, packet stuffing, and metric name -> ID map, and the metrics ring buffer
-
-#### Binary encoding
-
-* In its simplest form the string `api.request.count 1784378411 7` is a valid metric emission. However, that format is very poor for performance.
-* The metrics are instead transmitted in a binary format that doesn't require string parsing on the receiving end.
-
-#### Packet stuffing
-
-Networks transmit data via packets, and packets have a maximum size. A simplified MTU for this is 1,500 bytes, and of that about 1,492 are usable to transmit payload data. The client takes this into account, and stuffs as many client-side aggregated metrics into a single packet as it can without exceeding the MTU in order to minimize network traffic. When the client _either_ has a full packet's worth of data, or it's been 1s since the last packet sent, we send the data we have. In this way data is transmitted at least once per second (for low metric traffic), but can be transmitted much faster for higher volumes.
-
-#### Metric name -> ID mapping
-
-* Sending text metric names such as `api.request.count` for every mtric, and having that matched up to an accumulator metric on the receiving side in the database is very inefficient, because you would need a hash of `String -> accumulator` such that on every metric received there's a Hash lookup. Hashes are quick, but not nearly as fast as Arrays.
-* So, we pay a small RAM footprint penalty to have an array of accumulators on the receiving end (but for, say, 1,000 unique metrics this buffer is still under 64MB -- 10,000 unique metrics would be approximately 10x the RAM, so about 650MB).
-* The first time that a client sends a metric it sends the text-based form. The server then either looks up or assigns an integer ID to that metric name, and responds with this ID so that future metrics sent from the client can use the ID instead of the name. This allows the server-side to index incoming metrics directly into an Array for accumulation/aggregation. So, we trade a slightly slower initial metric emission for a much faster emission thereafter.
-
-#### Metrics ring buffer
-
-On the server side a 5-second aggregation ring buffer is keps in RAM in order to allow some slack time in the arrival of metrics (+/- 2 seconds around the current second). If the connection between client and server is (a) reliable, and (b) a short network distance, and if all system clocks are updated and synchronized to a time server, then this +/- 2 second buffer should be more than sufficient to get at or near 100% metric retention. Metrics outside of this +/- 2 second sliding window are discarded, since this is technically a time configuration issue for the clients, or a network connection problem. In any case, `stat-pg` is designed to provide both very fast real-time metric ingestion, but like StatsD by which it was inspired, some packet loss is considered okay.
-
+Metric names become 16-bit ids in `stat_pg_metrics`. The hot path never hashes a string. A packet is a segment count, then segments of one numeric width:
 
 ```
-========================================================================================
-                                    CLIENT / SERVER INTERACTION
-========================================================================================
-
-    CLIENT                                                    PostgreSQL BGWORKER
-  (Sends Metrics)                                            (stat-pg TCP Listener)
-        |                                                                 |
-        |------ 1. Handshake (Type 0x01): Metric Name Registration ------>|
-        |<----- 2. Response (Type 0x01): Assigned ID (4-byte i32) ------- |
-        |                                                                 |
-        |                                                                 |
-        |====== 3. Blast Ingestion Updates (Type 0x02): Binary Payload ==>|
-        |          [Type 0x02] [ID] [Value] [Timestamp]                   |
-        v                                                                 v
-
-========================================================================================
-                                     PACKET STRUCTURES
-========================================================================================
-
-1. REGISTRATION HANDSHAKE (Type 0x01)
-   Request:
-   +-----------+--------------------+----------------------------------+
-   | Type (1B) | Name Length (2B)   | Metric Name String (UTF-8, Var)  |
-   |   0x01    | e.g. 0x0011 (17)   | "api.request.count"              |
-   +-----------+--------------------+----------------------------------+
-   Response:
-   +-----------+--------------------+----------------------------------+-----------------+
-   | Type (1B) | Name Length (2B)   | Metric Name String (UTF-8, Var)  | Metric ID (4B)  |
-   |   0x01    | e.g. 0x0011 (17)   | "api.request.count"              | 1042 (LE i32)   |
-   +-----------+--------------------+----------------------------------+-----------------+
-
-2. INGESTION UPDATE (Type 0x02)
-   +-----------+-----------------+-------------------+---------------------+
-   | Type (1B) | Metric ID (4B)  | Value (8B f64)    | Timestamp (8B i64)  |
-   |   0x02    |  1042 (LE i32)  |   12.5 (LE float) | 1721237340 (LE int) |
-   +-----------+-----------------+-------------------+---------------------+
-
-========================================================================================
-                             IN-MEMORY SLIDING WINDOW (5-Slot Array)
-========================================================================================
-
-  Incoming stream timestamp = 105
-  Window slots mapped using: idx = ts % 5 (window_size)
-
-      Slot 0          Slot 1          Slot 2          Slot 3          Slot 4
-   +------------+  +------------+  +------------+  +------------+  +------------+
-   |  ts: 100   |  |  ts: 101   |  |  ts: 102   |  |  ts: 103   |  |  ts: 104   |
-   |  data:     |  |  data:     |  |  data:     |  |  data:     |  |  data:     |
-   |  [id1: v1] |  |  [id1: v2] |  |  [id1: v3] |  |  [id1: v4] |  |  [id1: v5] |
-   |  [id2: v1] |  |  [id2: v2] |  |  [id2: v3] |  |  [id2: v4] |  |  [id2: v5] |
-   +------------+  +------------+  +------------+  +------------+  +------------+
-         |
-         | (Incoming packet at 105 arrives: idx = 0)
-         v
-  [ EVICT & FLUSH ]  <-- Slot 0 (ts 100) is evicted & overwritten with ts 105
-         |
-         v
-========================================================================================
-                             DATABASE INGESTION (SPI Flush)
-========================================================================================
-
-         |
-         +--> [ Convert Slot Data to Active Entries Array: (metric_id, aggregated_value) ]
-         |
-         +--> [ SPI Parameterized Upsert Transactions ]
-         |
-         +--> [ DB ROLLUP TABLES ]
-              ├── stat_pg_secs (at = 100)
-              ├── stat_pg_mins (at = 100 / 60)
-              ├── stat_pg_hours (at = 100 / 3600)
-              ├── stat_pg_days (at = 100 / 86400)
-              └── stat_pg_30s (at = 100 / 2592000)
+[num_segments u8]
+  [format_id u8] [num_updates u16 LE] [updates...]
 ```
 
-### Network Protocol Format
+There are 16 formats, from 2 bytes (`+1` / `-1` and an id) up to 10 bytes (an id and an `f64`). The widths are in `USER_GUIDE.md`. Updates for an id the worker has not loaded yet are ignored. Ids are not assigned by a handshake; the TCP registration protocol that used to do that was removed.
 
-`stat-pg` communicates over a custom bidirectional binary TCP protocol:
+Each worker adds into an in-memory `Vec<f64>`. Every `stat_pg.flush_interval` seconds (default **10**, not 1) it swaps that buffer out, writes a CSV under `/dev/shm`, and `COPY`s it into the unlogged `stat_pg_staging` table. Worker 0 merges staging into `stat_pg_secs`. Other workers roll completed epochs up to minutes, hours, days, and 30-day buckets, coordinated by watermarks in `stat_pg_rollups`. The merge runs with `synchronous_commit = off`.
 
-1. **Metric Registration Handshake (Type `0x01`)**
-   - **Client Request**: `[0x01 (1B)] [Name Length (2B BE)] [Name String (UTF-8)]`
-   - **Server Response**: `[0x01 (1B)] [Name Length (2B BE)] [Name String (UTF-8)] [Metric ID (4B LE i32)]`
-   - Once a metric is registered, the client uses the returned 4-byte `Metric ID` for subsequent metric updates to avoid parsing overhead.
+`stat_pg.buffer_window` is still a GUC and nothing reads it. The old five-second arrival window left with TCP. The timestamp on a row is the flush time.
 
-2. **Metric Update (Type `0x02`)**
-   - **Client Payload**: `[0x02 (1B)] [Metric ID (4B LE i32)] [Value (8B LE f64)] [Timestamp (8B LE i64)]`
-   - **Server Processing**: Parsed metrics are placed into a lock-free Single-Producer Single-Consumer (SPSC) ring buffer to be processed by the background aggregator thread.
+An optional eBPF XDP program lives at `src/bpf/stat_pg_xdp.bpf.c`. It is not attached by default. Loading it is described in `agent_docs/01_orientation/onboarding.md`.
+
+### Install on a database you already have
+
+Yes. It is a normal extension: `shared_preload_libraries = 'stat_pg'`, restart, `CREATE EXTENSION stat_pg`. One worker pool binds the UDP port and flushes into the single database named by `stat_pg.database` (default `postgres`).
 
 ---
 
-## Configuration (GUCs)
-
-You can customize the extension inside `postgresql.conf` using the following configuration parameters:
+## Configuration
 
 ```ini
 # postgresql.conf
-shared_preload_libraries = 'stat_pg' # Required to load the worker on startup
+shared_preload_libraries = 'stat_pg' # required, or the workers never start
 
-stat_pg.database = 'postgres'        # The database to connect to and flush metrics into
-stat_pg.user = 'postgres'            # The database user to run the worker as
-stat_pg.bind_address = '0.0.0.0'     # The IP address to bind the TCP listener to
-stat_pg.port = 8125                  # The TCP port to listen on
-stat_pg.flush_interval = 1.0         # Interval in seconds to flush aggregated data to tables
-stat_pg.buffer_window = 5            # Sliding window size in seconds to buffer metrics (default: 5)
+stat_pg.database = 'postgres'         # database the workers connect to
+stat_pg.user = 'postgres'             # role they connect as
+stat_pg.bind_address = '0.0.0.0'      # UDP bind address
+stat_pg.port = 8125                   # UDP port
+stat_pg.workers = 4                   # processes, 1–16, read at startup
+stat_pg.threads_per_worker = 1        # UDP receiver threads, 1–32, read at startup
+stat_pg.flush_interval = 10.0         # seconds between flushes, 0.1–3600, read at startup
 
-# Aggregation levels (toggle individual resolutions on or off)
-stat_pg.aggregate_secs = on          # Aggregate per-second metrics (stat_pg_secs, default: on)
-stat_pg.aggregate_mins = on          # Aggregate per-minute metrics (stat_pg_mins, default: on)
-stat_pg.aggregate_hours = on         # Aggregate per-hour metrics (stat_pg_hours, default: on)
-stat_pg.aggregate_days = on          # Aggregate per-day metrics (stat_pg_days, default: on)
-stat_pg.aggregate_30s = on           # Aggregate 30-day metrics (stat_pg_30s, default: on)
+# stat_pg.buffer_window exists (default 5) and is not used
+
+stat_pg.aggregate_secs = on           # stat_pg_secs
+stat_pg.aggregate_mins = on           # stat_pg_mins
+stat_pg.aggregate_hours = on          # stat_pg_hours
+stat_pg.aggregate_days = on           # stat_pg_days
+stat_pg.aggregate_30s = on            # stat_pg_30s, 30-day buckets
 ```
 
-### Can this be installed on an existing database?
-**Yes!** Since it is a standard PostgreSQL extension, you can install it on any existing database cluster. 
-* **Note**: Because a single background worker process binds to the TCP port, it flushes metrics into the single database configured by `stat_pg.database` (defaulting to `'postgres'`). It is recommended to use a dedicated database or dedicated tables for metrics to isolate the data, especially if you're dealing with 100,000+ metric events per second -- at that point you're going to need a dedicated server for aggregation and reporting. In some tests, depending on the hardware you're running it on, servers with 4 vCPUs can ingest up to 10M metrics per second. Due to the current design of `stat-pg` there is no real benefit to using more cores than this, because all in-memory aggregation results in a single database writer, which means that part of the system is effectively single-threaded. 10M metrics/second of ingestion is still very fast, however.
+Bind address, port, flush interval, worker count, and threads per worker are captured when the worker starts. Changing them means a Postgres restart. The `stat_pg.aggregate_*` flags are read on each flush, so `SELECT pg_reload_conf();` is enough for those.
 
 ---
 
-## Local Development & Testing
+## Tests
 
-We build and run `stat-pg` inside an isolated Docker container to avoid polluting or crashing your host system's PostgreSQL installation.
-
-### 1. Start the Environment
-Spin up the containerized database (Postgres 16) with Rust compile libraries:
 ```bash
 docker compose up --build -d
-```
-* Binds PostgreSQL on host port **`5433`** (to avoid conflicts with local servers).
-* Exposes TCP metrics port on host port **`8125`**.
-
-### 2. Run the Test Suite
-`stat-pg` includes Rust unit tests for parsing, and live database integration tests using `#[pg_test]`:
-```bash
 docker compose exec db cargo test
 ```
 
-### 3. Manual Ingestion Verification (TCP)
-You can verify the TCP pipeline manually by executing a Python one-liner on your host machine to register a metric name and send an update:
-
-1. **Verify tables are empty**:
-   ```bash
-   docker compose exec db psql -U postgres -c "SELECT * FROM stat_pg_secs;"
-   ```
-2. **Send binary packets over TCP** using a Python one-liner:
-   ```bash
-   python3 -c '
-   import socket, struct
-   s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-   s.connect(("127.0.0.1", 8125))
-   name = b"api.request.count"
-   # Send Registration (0x01)
-   s.sendall(b"\x01" + struct.pack(">H", len(name)) + name)
-   resp = s.recv(1024)
-   metric_id = struct.unpack("<i", resp[-4:])[0]
-   # Send Metric Update (0x02) - ID, value=12.5, timestamp=1721237340
-   s.sendall(b"\x02" + struct.pack("<i d q", metric_id, 12.5, 1721237340))
-   s.close()
-   '
-   ```
-3. **Wait 1 second** (to trigger the flush interval) and query the seconds resolution table. Since metric names are normalized to IDs internally, join `stat_pg_secs` with the lookup table:
-   ```bash
-   docker compose exec db psql -U postgres -c "
-   SELECT m.name as code, e.at, e.value 
-   FROM stat_pg_secs e 
-   JOIN stat_pg_metrics m ON e.metric_id = m.id;
-   "
-   ```
-   **Output**:
-   ```text
-          code        |     at     |      value      
-   -------------------+------------+-----------------
-    api.request.count | 1721237340 | 12.500000000000
-   (1 row)
-   ```
+Parsing tests are plain Rust. The `#[pg_test]`(s) run against the Postgres in the container.
 
 ---
 
-## Benchmarking
+## Benchmarks
 
-Included is a high-speed, multi-threaded TCP stress test benchmark tool inside `bench/` to check your environment's ingestion limits.
+Two numbers show up in public material. They are not two measurements of the same thing, and this README did not re-run either of them.
 
-### 1. Compile the Benchmark Tool
-On your host machine, compile the tool in release mode:
-```bash
-cd bench
-cargo build --release
-```
+### 14.3 million metrics/sec — the old TCP sample
 
-### 2. Run the Benchmark
-Run the stress test against the local database container:
-```bash
-./target/release/stat_pg_bench [options]
-```
+An earlier copy of this file printed a `stat_pg_bench` result from when ingest was a bidirectional TCP handshake:
 
-**Options**:
-- `--host <ip>` (default: `127.0.0.1`)
-- `--port <port>` (default: `8125`)
-- `--threads <num>` (default: CPU cores, though typical tests should limit this to 1-4 threads)
-- `--duration <secs>` (default: 180)
-- `--metrics <num>` (default: 1000, the cardinality of the incoming data -- i.e. 1,000 uniquely named metrics)
-
-**Example**:
-```bash
-./target/release/stat_pg_bench --threads 4 --duration 5 --metrics 1000
-```
-
-Console Output Example:
 ```text
-==================================================
-stat_pg_bench Starting Bidirectional TCP Stress Test
-Target Address : 127.0.0.1:8125
 Sender Threads : 4
-Run Duration   : 5 seconds (0.1 minutes)
+Run Duration   : 5 seconds
 Unique Metrics : 1000
 Protocol Format: Bidirectional TCP (ID Handshake)
-==================================================
-Blasting TCP metric updates to target server...
-==================================================
-Benchmark Complete!
 Elapsed Time   : 5.13s
-Total Packets  : 717,255
-Total Metrics  : 71,725,500
-Total Bytes    : 1436.46 MB
-Average PPS    : 139,862.11 Batches/sec (100 updates/batch)
 Average MPS    : 14,345,100 Metrics/sec (Ingested)
 Throughput     : 280.10 MB/sec
-==================================================
 ```
-This demonstrates blasting **14.3 million metrics/sec** over a **280 MB/sec** network throughput, with the database background worker successfully parsing, aggregating in-memory, and flushing directly inside PostgreSQL.
+
+That is **14.3 million metrics/sec** over about **280 MB/sec**, 4 threads, 5 seconds, 1,000 names. The repository does not record which machine printed it. `optimize-ideas.md` (section 2.3) describes that TCP design topping out around 7–14 million metrics/sec before it was removed: connection overhead, and an 8-byte timestamp on every update, dominated the wire.
+
+The bench tool in this tree is UDP. It will not reprint that banner. A separate note in `agent_docs/03_deep_dives/network_ingestion_scaling.md` puts a single UDP socket thread near ~14.5 million metrics/sec because of one core. That note is not the 14.3 million TCP sample.
+
+### 1.147 billion metrics/sec — persisted, with client-side pre-aggregation
+
+`optimize-ideas.md` (section 1.12) and the same deep dive record **1.147 billion metrics/sec persisted** into PostgreSQL: **68.87 billion metrics in 60 seconds**. The method is `stat_pg_bench --local-agg`: each sender thread sums locally, then packs the resulting values into MTU-sized binary datagrams.
+
+In the tool that is in this tree, `--local-agg` sums a batch of 5,000 samples and sends immediately. The site's footnote describes the published run as accumulating **per second** across 64 threads. That is a different cadence than the current batch of 5,000. The command below is what this tree actually runs.
+
+The MPS line needs a careful reading. `Average MPS ... Metrics/sec (Sent)` is `total_sent / seconds`, and `total_sent` is the **sum of the positive per-metric values** in those datagrams. A sample of `1` counts as one. A sample drawn from the large-integer branches (up to 2^32, and a thinner branch up to 10^7) counts as its full numeric value. `Total Metrics Generated (Raw)` is the loop count, which is a different and smaller number. After the run the tool prints `Values Persisted` from `SUM(stat_pg_secs)`. The 1.147B figure is the project treating that value-sum, after pre-aggregation, as a metric rate. It is not a count of UDP packets.
+
+[statpg.com](https://statpg.com/) publishes the same 1.147B figure and describes the rig in the homepage footnote: client-side pre-aggregation, **64 sender threads**, a 2026 MacBook Pro with an M5 Max, `stat_pg_bench` inside a Linux Docker container, on the local container network (the site writes the OS as "macOS Tohoe"). The journey page also quotes **2.88 billion metrics/sec** as a raw in-memory ingest rate under that same `--local-agg` setup, and separate eBPF numbers (13.03 GB/s, 9.50 million packets/sec). Those are not the 1.147B persistence figure. On a physical NIC the wire rate is the link rate.
+
+Reproduce the persistence run with the bench tool that is in this repo, after `CREATE EXTENSION stat_pg`, against the compose database:
+
+```bash
+cargo run --release --manifest-path bench/Cargo.toml -- \
+  --host 127.0.0.1 \
+  --port 8125 \
+  --db-port 5433 \
+  --threads 64 \
+  --duration 60 \
+  --metrics 1000 \
+  --local-agg
+```
+
+`--local-agg` is the switch that makes the billion-scale figure possible. Leave it off and the tool sends unaggregated updates; expect something far closer to a single machine's UDP ceiling than to 1.147B. Your hardware will not match the M5 Max number just because the command line does. `--readers N` adds concurrent SQL readers. The full flag list is in `USER_GUIDE.md`.
 
 ---
 
-## Website & Resources
+## What to fix on statpg.com
 
-Check out **[https://statpg.com/](https://statpg.com/)** for additional resources:
-- **[How It Works](https://statpg.com/how-it-works/)**: Complete architecture flow and wire protocol specifications.
-- **[The Optimization Journey](https://statpg.com/the-journey/)**: How the ingestion pipeline was optimized to 1.14+ billion metrics per second.
-- **Benchmark Disclosures**: Detailed test environment specs, eBPF XDP network bypass details, and storage efficiency metrics.
+The site is not in this repository. As of this writing it still disagrees with the code:
+
+- The footer badge and `/version.txt` say **v1.1.0**. This repo's tags and `Cargo.toml` stop at **v0.5.0**.
+- The homepage quickstart sends StatsD text to **UDP 8125**. The extension will not parse it. StatsD text goes to the proxy on **8126**.
+- `how-it-works` shows `stat_pg.flush_interval = 1.0`. The code default is **10.0**.
+- That same page joins `stat_pg_metrics.tag`. The column does not exist. The table is `id`, `name`, `type`.
+- It also says a UDP sender can register metric names. Registration is an SQL insert. The UDP port only updates ids the worker has already loaded.
+
+---
+
+More of the wire format, the GUC list, and the query examples are in [`USER_GUIDE.md`](USER_GUIDE.md).
