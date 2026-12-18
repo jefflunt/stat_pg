@@ -230,7 +230,7 @@ ORDER BY h.at ASC;
 ```
 
 ### What the stored number means
-Every accepted update is added into an in-memory `f64`. On flush, a bucket is written only when that sum is **greater than zero**. A flush that nets to zero or negative is dropped, so a decrement-only series can disappear.
+Every accepted update is added into an in-memory `f64`. On flush, a bucket is written whenever that sum is **non-zero** (positive or negative). A flush that nets to zero is dropped.
 
 - **Counters**: `SUM(s.value)` across buckets.
 - **Anything else**: the table holds sums of samples, not a gauge's last write, a histogram, or the min/max of the raw values. `AVG(s.value)` averages those sums.

@@ -80,7 +80,7 @@ That is the whole compatibility claim.
 - **Not Prometheus.** No PromQL, no scrape, no label sets. A metric is a flat name plus a type string in `stat_pg_metrics`, and a summed `double precision` in a rollup table.
 - **No alerting.** Nothing in this repo evaluates rules or sends notifications.
 
-Ingest only adds. A bucket is written when its sum is greater than zero; a flush that nets to zero or below is dropped. `SUM` in SQL is the native reading. `AVG`, `MIN`, and `MAX` run over stored bucket sums, which is not the same as aggregating the original samples.
+Ingest only adds. A bucket is written when its sum is non-zero; a flush that nets to zero is dropped. `SUM` in SQL is the native reading. `AVG`, `MIN`, and `MAX` run over stored bucket sums, which is not the same as aggregating the original samples.
 
 The ingest port is open. UDP 8125 is unauthenticated and unencrypted, bound to `0.0.0.0` by default, inside the Postgres process. Any host that can send a datagram to it can add to any metric id the workers currently know. Names are not created on that port; they are inserted through SQL (the proxy does that with its database login). Do not publish 8125 on the public internet. There is no auth hook on the parser. This is early alpha.
 
