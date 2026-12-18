@@ -233,7 +233,7 @@ fn flush_slot(client: &mut SpiClient<'_>, ts: i64, data: &[f64]) -> Result<(), p
 
     let mut active_entries = Vec::new();
     for (metric_id, &value) in data.iter().enumerate() {
-        if value > 0.0 {
+        if value != 0.0 {
             active_entries.push((metric_id as i32, value));
         }
     }
@@ -1753,7 +1753,7 @@ pub extern "C-unwind" fn stat_pg_main(_arg: pg_sys::Datum) {
                     max_valid_id.store(db_max_id, Ordering::Relaxed);
 
                     // 2. Flush slot data
-                    let flushed_rows = local_flush_buffer.iter().filter(|&&v| v > 0.0).count() as f64;
+                    let flushed_rows = local_flush_buffer.iter().filter(|&&v| v != 0.0).count() as f64;
                     let t_flush = SystemTime::now();
                     flush_slot(client, at, &local_flush_buffer)?;
                     let flush_ms = t_flush.elapsed().unwrap_or_default().as_secs_f64() * 1000.0;
@@ -1836,7 +1836,7 @@ pub extern "C-unwind" fn stat_pg_main(_arg: pg_sys::Datum) {
         Spi::connect_mut(|client| {
             let _ = client.update("SET LOCAL synchronous_commit = off;", None, &[]);
             let active = active_buffer.lock().unwrap();
-            let has_values = active.iter().any(|&v| v > 0.0);
+            let has_values = active.iter().any(|&v| v != 0.0);
             if has_values {
                 if flush_slot(client, final_at, &*active).is_ok() {
                     let _ = staging_merge(client);
@@ -2231,6 +2231,38 @@ mod tests {
             .expect("Expected a value");
 
             assert_eq!(val2, 10.0);
+
+            // Negative flush (e.g. decrements) should persist and adjust existing bucket
+            let data3 = vec![0.0, -3.0];
+            crate::flush_slot(client, 1000, &data3).expect("Negative flush slot failed");
+            crate::staging_merge(client).expect("Merge failed");
+
+            let val3 = client.select(
+                "SELECT value::float8 FROM stat_pg_secs WHERE metric_id = 1 AND at = 1000;",
+                None, &[]
+            ).expect("Select failed")
+            .first()
+            .get_one::<f64>()
+            .expect("Failed to get one")
+            .expect("Expected a value");
+
+            assert_eq!(val3, 7.0);
+
+            // Purely negative bucket on a new timestamp should also persist
+            let data4 = vec![0.0, -5.0];
+            crate::flush_slot(client, 1001, &data4).expect("Pure negative flush slot failed");
+            crate::staging_merge(client).expect("Merge failed");
+
+            let val4 = client.select(
+                "SELECT value::float8 FROM stat_pg_secs WHERE metric_id = 1 AND at = 1001;",
+                None, &[]
+            ).expect("Select failed")
+            .first()
+            .get_one::<f64>()
+            .expect("Failed to get one")
+            .expect("Expected a value");
+
+            assert_eq!(val4, -5.0);
         });
     }
 
