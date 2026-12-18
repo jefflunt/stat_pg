@@ -104,8 +104,8 @@ pub extern "C-unwind" fn _PG_init() {
 
     GucRegistry::define_string_guc(
         c"stat_pg.bind_address",
-        c"IP address to bind the TCP listener to",
-        c"The local IP address that the TCP listener socket binds to.",
+        c"IP address to bind the UDP listener to",
+        c"The local IP address that the UDP listener socket binds to.",
         &BIND_ADDR,
         GucContext::Sighup,
         GucFlags::default(),
@@ -113,8 +113,8 @@ pub extern "C-unwind" fn _PG_init() {
 
     GucRegistry::define_int_guc(
         c"stat_pg.port",
-        c"TCP port to listen on",
-        c"The local TCP port that the listener socket binds to.",
+        c"UDP port to listen on",
+        c"The local UDP port that the listener socket binds to.",
         &PORT,
         1024,
         65535,

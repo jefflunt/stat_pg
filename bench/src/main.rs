@@ -111,7 +111,7 @@ fn flush_format_buffers<F>(
 
 fn print_help() {
     println!(
-        "stat_pg_bench - High-speed TCP stress test benchmark tool\n\n\
+        "stat_pg_bench - High-speed UDP stress test benchmark tool\n\n\
          Usage: stat_pg_bench [OPTIONS]\n\n\
          Options:\n  \
            --host <str>      Target host IP (default: 127.0.0.1)\n  \
