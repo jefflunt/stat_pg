@@ -13,12 +13,12 @@
 
 <p align="center">
   🌐 <strong>Website:</strong> <a href="https://statpg.com/">https://statpg.com/</a>
-  · <strong>This tree:</strong> v0.5.0
+  · <strong>This tree:</strong> v0.5.2
 </p>
 
 A minimalist PostgreSQL extension for metric ingestion and aggregation.
 
-`stat-pg` v0.5.0 (this crate, and the latest git tag) runs UDP listeners inside PostgreSQL as background workers, sums metrics in memory, and writes the sums to ordinary tables. You query them with SQL, including joins against the rest of your data.
+`stat-pg` v0.5.2 (this crate, and the latest git tag) runs UDP listeners inside PostgreSQL as background workers, sums metrics in memory, and writes the sums to ordinary tables. You query them with SQL, including joins against the rest of your data.
 
 The extension listens on **UDP 8125** and speaks a binary packet format. It does not accept TCP, and it does not parse StatsD or Graphite text. Apps that already speak StatsD point at the bundled `stat_pg_client` proxy on **UDP 8126**, which registers names and forwards binary datagrams to 8125.
 

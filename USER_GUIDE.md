@@ -1,6 +1,6 @@
 # stat-pg User Guide
 
-`stat-pg` **v0.5.0** is a high-performance, minimalist PostgreSQL extension written in Rust (using `pgrx`) that runs metric ingestion and hierarchical time-series rollups directly inside the PostgreSQL database engine. That version is `Cargo.toml` and the latest git tag. The v1.1.0 badge on [statpg.com](https://statpg.com/) is the site's `version.txt`, not a tag in this repository.
+`stat-pg` **v0.5.2** is a high-performance, minimalist PostgreSQL extension written in Rust (using `pgrx`) that runs metric ingestion and hierarchical time-series rollups directly inside the PostgreSQL database engine. That version is `Cargo.toml` and the latest git tag. The v1.1.0 badge on [statpg.com](https://statpg.com/) is the site's `version.txt`, not a tag in this repository.
 
 This guide explains how `stat-pg` works, its architectural relationship to Etsy's `statsd`, why it adopts a radically minimal philosophy to achieve multi-million metrics/second ingestion, and how to configure, emit, and query metrics effectively.
 
