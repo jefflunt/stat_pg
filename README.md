@@ -22,7 +22,7 @@ A minimalist PostgreSQL extension for metric ingestion and aggregation.
 
 The extension listens on **UDP 8125** and speaks a binary packet format. It does not accept TCP, and it does not parse StatsD or Graphite text. Apps that already speak StatsD point at the bundled `stat_pg_client` proxy on **UDP 8126**, which registers names and forwards binary datagrams to 8125.
 
-[statpg.com](https://statpg.com/) has the architecture write-up and the optimization story. A few things on that site do not match this repository; they are listed at the bottom.
+[statpg.com](https://statpg.com/) has the architecture write-up and the optimization story.
 
 ---
 
@@ -197,18 +197,6 @@ cargo run --release --manifest-path bench/Cargo.toml -- \
 ```
 
 `--local-agg` is the switch that makes the billion-scale figure possible. Leave it off and the tool sends unaggregated updates; expect something far closer to a single machine's UDP ceiling than to 1.147B. Your hardware will not match the M5 Max number just because the command line does. `--readers N` adds concurrent SQL readers. The full flag list is in `USER_GUIDE.md`.
-
----
-
-## What to fix on statpg.com
-
-The site is not in this repository. As of this writing it still disagrees with the code:
-
-- The footer badge and `/version.txt` say **v1.1.0**. This repo's tags and `Cargo.toml` stop at **v0.5.0**.
-- The homepage quickstart sends StatsD text to **UDP 8125**. The extension will not parse it. StatsD text goes to the proxy on **8126**.
-- `how-it-works` shows `stat_pg.flush_interval = 1.0`. The code default is **10.0**.
-- That same page joins `stat_pg_metrics.tag`. The column does not exist. The table is `id`, `name`, `type`.
-- It also says a UDP sender can register metric names. Registration is an SQL insert. The UDP port only updates ids the worker has already loaded.
 
 ---
 
